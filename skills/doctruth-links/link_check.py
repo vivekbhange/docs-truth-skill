@@ -52,7 +52,7 @@ SEVERITIES = ("high", "medium", "low", "info")
 SEV_RANK = {name: i for i, name in enumerate(SEVERITIES)}
 MAX_FILE_BYTES = 2_000_000
 MAX_INDEX_FILES = 20000
-USER_AGENT = "doctruth-link-check/1.0 (+https://github.com/vivekbhange-hub/docs-truth-skill)"
+USER_AGENT = "doctruth-link-check/1.0 (+https://github.com/vivekbhange/docs-truth-skill)"
 
 RULES = {
     "LK001": ("high", "Relative file link does not exist"),

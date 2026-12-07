@@ -35,7 +35,7 @@ Everything runs locally with the Python standard library. The output is determin
 ## Install
 
 ```
-/plugin marketplace add vivekbhange-hub/docs-truth-skill
+/plugin marketplace add vivekbhange/docs-truth-skill
 /plugin install docs-truth-skill@docs-truth-skill
 ```
 

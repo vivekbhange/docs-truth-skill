@@ -9,7 +9,7 @@
       "description": "Five skills and two agents that check links and anchors, compare documented CLI flags and environment variables with the code, statically check code snippets and version numbers, merge everything into one prioritised report, and write docs that stay true.",
       "source": "./",
       "category": "development",
-      "homepage": "https://github.com/vivekbhange-hub/docs-truth-skill"
+      "homepage": "https://github.com/vivekbhange/docs-truth-skill"
     }
   ]
 }
