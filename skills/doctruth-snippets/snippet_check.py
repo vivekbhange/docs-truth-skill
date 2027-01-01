@@ -73,7 +73,7 @@ RULES = {
 
 LANG_ALIASES = {
     "py": "python", "python3": "python", "python": "python", "pycon": "python", "py3": "python",
-    "json": "json", "jsonc": "jsonc", "json5": "jsonc",
+    "json": "json", "jsonc": "jsonc",
     "yaml": "yaml", "yml": "yaml",
     "toml": "toml",
     "sh": "shell", "bash": "shell", "shell": "shell", "zsh": "shell", "console": "console", "shell-session": "console",
@@ -83,7 +83,8 @@ LANG_ALIASES = {
     "go": "go", "golang": "go",
 }
 SKIP_LANGS = {"text", "txt", "plain", "plaintext", "output", "log", "diff", "patch", "mermaid", "ini", "csv", "tsv",
-              "html", "xml", "css", "sql", "dockerfile", "makefile", "env", "dotenv", "http", "graphql", "markdown", "md"}
+              "html", "xml", "css", "sql", "dockerfile", "makefile", "env", "dotenv", "http", "graphql", "markdown", "md",
+              "json5"}  # JSON5 allows bare keys and single quotes; the standard library cannot read it
 SHELL_COMMAND_STARTS = ("pip", "pip3", "npm", "npx", "yarn", "pnpm", "git", "cd", "python", "python3", "curl", "wget",
                         "cargo", "go", "docker", "make", "brew", "apt", "apt-get", "export", "cp", "mkdir", "sudo", "uv")
 STOP_PROGRAMS = {"curl", "wget", "tar", "unzip", "django-admin", "npx", "pipx", "brew", "apt", "apt-get", "docker",
@@ -311,6 +312,12 @@ def check_json(lines: list, lang: str):
     except ValueError as error:
         message = getattr(error, "msg", str(error))
         line = max((getattr(error, "lineno", 1) or 1) - 1, 0)
+        if re.match(r'\s*"(?:[^"\\]|\\.)*"\s*:', text):
+            try:                                    # one or more properties to paste into an existing file
+                json.loads("{" + text.strip().rstrip(",") + "}")
+                return []
+            except ValueError:
+                pass
         if message.startswith("Extra data"):
             try:
                 parse_json_documents(text)
@@ -393,7 +400,7 @@ def check_toml(lines: list, loader=None):
     if module is None:
         return [], False
     text = "\n".join(lines)
-    if not text.strip():
+    if not text.strip() or "{{" in re.sub(r'"[^"\n]*"', '""', text):   # a template, not TOML yet
         return [], True
     try:
         module.loads(text)
@@ -962,7 +969,38 @@ def path_like(token: str) -> bool:
     return bool(token) and not any(c in token for c in "$*~<>`{}=|") and not token.startswith(("-", "http:", "https:"))
 
 
-def check_commands(commands: list, project: Project, project_names: set):
+# Folders that a build or a package manager makes, so a clean checkout does not have them.
+GENERATED_DIRS = {".venv", "venv", "env", ".env", "node_modules", "target", "build", "_build", "dist", "out", ".tox"}
+STAND_IN_RE = re.compile(r"^(?:path|(?:your|my|new|some|example|demo)(?:[-_].*)?|.*[-_](?:name|here))$", re.I)
+GIT_CLONE_RE = re.compile(r"\bgit\s+clone\s+([^\n`&;|]+)")
+
+
+def cloned_folders(text: str) -> set:
+    """Names of the folders that the `git clone` commands in a document make."""
+    names = set()
+    for m in GIT_CLONE_RE.finditer(text):
+        target = [t for t in tokenize(m.group(1)) if not t.startswith("-")]
+        source = [i for i, t in enumerate(target) if "/" in t or ":" in t]
+        if source:
+            rest = target[source[0]:]
+            names.add((rest[1] if len(rest) > 1 and path_like(rest[1]) else
+                       posixpath.splitext(posixpath.basename(rest[0].rstrip("/")))[0]).strip("/"))
+    return names
+
+
+def made_by_reader(rel: str, project: Project) -> bool:
+    """True for a path that cannot be expected in the project: outside it, built later, or a stand-in name."""
+    parts = [p for p in posixpath.normpath(rel).split("/") if p not in ("", ".")]
+    if rel.startswith("/") or not parts or parts[0] == "..":
+        return True
+    if any(p in GENERATED_DIRS for p in parts[:-1]) or parts[0] in GENERATED_DIRS:
+        return True
+    if parts[0] == "bin" and not os.path.isdir(os.path.join(project.root, "bin")):
+        return True
+    return any(STAND_IN_RE.match(p) for p in parts)
+
+
+def check_commands(commands: list, project: Project, project_names: set, clones=frozenset()):
     """SN014 for commands that name a file, script or folder that does not exist (repo root assumed)."""
     problems = []
     cwd, stop, created = "", False, set()
@@ -975,6 +1013,8 @@ def check_commands(commands: list, project: Project, project_names: set):
         return os.path.exists(full) or rel in created
 
     def missing(offset: int, kind: str, rel: str):
+        if made_by_reader(rel, project):
+            return
         near = None
         base = posixpath.basename(rel.rstrip("/"))
         pool = {posixpath.basename(p): p for p in project.file_index()}
@@ -1015,7 +1055,14 @@ def check_commands(commands: list, project: Project, project_names: set):
                 if clone_dir and args[0].rstrip("/") == clone_dir:
                     cwd, clone_dir = "", None
                     continue
-                if exists(args[0]):
+                first, _, rest = args[0].strip("/").partition("/")
+                if first in clones and not exists(first):
+                    # Cloned earlier in this document: this project itself, or another one that cannot be checked.
+                    if norm_pkg(first) in project_names and (not rest or exists(rest)):
+                        cwd = rest
+                    else:
+                        stop = True
+                elif exists(args[0]):
                     cwd = posixpath.normpath(posixpath.join(cwd, args[0]))
                 else:
                     if not stop:
@@ -1165,6 +1212,7 @@ def analyse_file(rel: str, text: str, project: Project, stats: dict, toml_loader
     history = posixpath.basename(rel).lower().startswith(HISTORY_NAMES)
     variants = project.name_variants()
     project_names = set(variants)
+    clones = cloned_folders(text)
     for fence in fences:
         stats["fences"] += 1
         lang = fence.lang
@@ -1207,7 +1255,7 @@ def analyse_file(rel: str, text: str, project: Project, stats: dict, toml_loader
             found += probs
             has_prompts = any(re.match(r"^\s*\$\s", l) for l in fence.lines)
             if lang_for_checks in ("shell", "console") or has_prompts:
-                found += check_commands(commands, project, project_names)
+                found += check_commands(commands, project, project_names, clones)
         elif lang in SKIP_LANGS or lang == "":
             pass
         else:

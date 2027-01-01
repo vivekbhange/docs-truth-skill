@@ -19,6 +19,11 @@ All notable changes to this project are listed here. The format follows
   - the alt text of an image in a heading was added, GitHub leaves it out.
 - It no longer accepts anchors that do not exist on GitHub (118 in the same READMEs).
 - Links to `#readme` and to ids with GitHub's `user-content-` prefix are understood.
+- `snippet_check.py` reported paths that a reader makes, not the project (SN014): virtual
+  environments, build output, folders cloned earlier in the document, and stand-in names such as
+  `your-project`. In the READMEs of 100 well-known projects 15 of 16 such findings are gone.
+- JSON properties to paste into a file, JSON5 and TOML templates with `{{ }}` are no longer called
+  invalid.
 
 ### Changed
 

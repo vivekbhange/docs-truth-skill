@@ -329,6 +329,14 @@ class ImportTests(unittest.TestCase):
         self.assertEqual([f["rule"] for f in found], ["SN009"])
 
 
+class DataFragmentTests(unittest.TestCase):
+    def test_json_properties_json5_and_toml_templates(self):
+        self.assertEqual(findings_for(fence("json", '"tool": "1.2.3",\n"other": {"a": 1}')), [])
+        self.assertEqual(findings_for(fence("json5", "{\n  posts: [{ id: '1', }],\n}")), [])
+        self.assertEqual(findings_for(fence("toml", "port = {{ .Envs.PORT }}")), [])
+        self.assertEqual([f["rule"] for f in findings_for(fence("json", '"tool": "1.2.3" "x"'))], ["SN002"])
+
+
 class CommandPathTests(unittest.TestCase):
     FILES = {"requirements.txt": "x\n", ".env.example": "A=1\n", "scripts/run.sh": "#!/bin/sh\n", "app.py": "x = 1\n",
              "package.json": '{"name": "p", "scripts": {"build": "x", "test": "y"}}', "Makefile": "build:\n\techo\n\n.PHONY: build\ntest:\n\techo\n",
@@ -350,6 +358,24 @@ class CommandPathTests(unittest.TestCase):
         self.assertEqual(self.commands("echo hi > new.py\npython new.py\ntouch x.sh\nbash x.sh\n"), [])
         self.assertEqual(self.commands("curl -O https://x.example/a.zip\nunzip a.zip\npython other.py\n"), [])
         self.assertEqual(self.commands("git clone https://github.com/other/thing.git\ncd thing\npython nothere.py\n"), [])
+
+    def test_paths_the_reader_makes_are_not_reported(self):
+        for body in ("source .venv/bin/activate\n", "./target/debug/tool --help\n", "./bin/server\n", "cd ../my-project\n", "cd your-project\n",
+                     "source /etc/os-release\n", "node dist/index.js\n", "bash path/to/run.sh\n"):
+            with self.subTest(body=body):
+                self.assertEqual(self.commands(body), [])
+        # A folder the project does have is still checked.
+        found = findings_for(fence("bash", "./bin/gone.sh\n"), dict(self.FILES, **{"bin/run.sh": "x"}))
+        self.assertEqual([f["rule"] for f in found], ["SN014"])
+
+    def test_a_folder_cloned_in_an_earlier_fence(self):
+        clone = fence("bash", "git clone --depth 1 https://github.com/me/proj.git") + "\n\nThen:\n\n"
+        self.assertEqual(findings_for(clone + fence("bash", "cd proj\npython app.py\n"), self.FILES), [])
+        self.assertEqual(findings_for(clone + fence("bash", "cd proj/scripts\nbash run.sh\n"), self.FILES), [])
+        found = findings_for(clone + fence("bash", "cd proj\npython gone.py\n"), self.FILES)
+        self.assertEqual([f["rule"] for f in found], ["SN014"])
+        other = fence("bash", "git clone https://github.com/x/vcpkg") + "\n\n" + fence("bash", "cd vcpkg/src\npython gone.py\n")
+        self.assertEqual(findings_for(other, self.FILES), [])
 
     def test_cloning_this_project_resets_to_the_root(self):
         self.assertEqual(self.commands("git clone https://github.com/me/proj.git\ncd proj\npip install -r requirements.txt\n"), [])
