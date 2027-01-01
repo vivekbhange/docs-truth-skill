@@ -87,9 +87,10 @@ AUTOLINK_RE = re.compile(r"<((?:https?|ftp)://[^\s<>]+)>")
 HTML_ATTR_RE = re.compile(r"""<(a|img|source|link|script|video|audio)\b[^>]*?\b(href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
 HTML_ID_RE = re.compile(r"""\b(?:id|name)\s*=\s*(?:"([^"]+)"|'([^']+)')""")
 BARE_URL_RE = re.compile(r"(?<![\w\"'<=/])(https?://[^\s<>\"'`\\\]]+)")
+HTML_HEADING_RE = re.compile(r"<h([1-6])\b[^>]*>(.*?)</h\1\s*>", re.I | re.S)
 EXPLICIT_ID_RE = re.compile(r"\s*\{#([\w:.-]+)\}\s*$")
 LINE_ANCHOR_RE = re.compile(r"^L\d+(C\d+)?(-L\d+(C\d+)?)?$")
-PLACEHOLDER_EXACT = {"#", "todo", "tbd", "fixme", "xxx", "link", "url", "...", "insert-link", "insert link",
+PLACEHOLDER_EXACT = {"#", "##", "todo", "tbd", "fixme", "xxx", "link", "url", "...", "insert-link", "insert link",
                      "your-link-here", "your link here", "changeme", "placeholder", "link-here", "path/to/file",
                      "link/to/file", "#todo", "#tbd", "#link"}
 PLACEHOLDER_RE = re.compile(
@@ -152,22 +153,45 @@ def prepare_markdown(text: str) -> list:
 
 
 def heading_text_to_slug_source(text: str) -> str:
-    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    """The text of a Markdown heading as a reader sees it. Code keeps every character, images leave nothing."""
+    kept = []
+
+    def keep(value: str) -> str:
+        kept.append(value)
+        return f"\ue000{len(kept) - 1}\ue001"
+
+    text = INLINE_CODE_RE.sub(lambda m: keep(m.group(2)), text)
+    text = re.sub(r"\\([!-/:-@\[-`{-~])", lambda m: keep(m.group(1)), text)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"\[([^\]]*)\]\[[^\]]*\]", r"\1", text)
-    text = re.sub(r"<[^>]+>", "", text)
-    text = text.replace("`", "")
-    text = html.unescape(text)
     text = re.sub(r"(?<![\w])_+([^_\n]+?)_+(?![\w])", r"\1", text)
-    text = re.sub(r":[a-z0-9_+\-]+:", "", text)
-    return text
+    text = html_text(text)
+    return re.sub("\ue000(\\d+)\ue001", lambda m: kept[int(m.group(1))], text)
+
+
+def html_text(text: str) -> str:
+    """Text without HTML tags and comments; <https://example.com> keeps its address."""
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = re.sub(r"<((?:https?|ftp)://[^\s<>]+)>", r"\1", text)
+    return html.unescape(re.sub(r"</?[A-Za-z][^<>]*>", "", text))
+
+
+def is_slug_char(char: str) -> bool:
+    """Letters, marks (accents, vowel signs, the emoji variation selector), digits, joiners, _ and - stay in an id."""
+    if char in "- _\u200c\u200d" or char.isalpha():
+        return True
+    category = unicodedata.category(char)
+    return category[0] == "M" or category in ("Nd", "Nl", "Pc")
+
+
+def slug_of_text(text: str) -> str:
+    return "".join(c for c in text.lower() if is_slug_char(c)).replace(" ", "-")
 
 
 def github_slug(text: str) -> str:
-    """GitHub's heading id: lowercase, drop punctuation, spaces to hyphens (no suffix handling)."""
-    text = heading_text_to_slug_source(text).strip().lower()
-    text = re.sub(r"[^\w\- ]", "", text)
-    return text.replace(" ", "-")
+    """GitHub's id for a Markdown heading: lowercase, drop punctuation, spaces to hyphens (no suffix handling)."""
+    return slug_of_text(heading_text_to_slug_source(text.strip()))
 
 
 def parse_headings(lines: list) -> list:
@@ -186,20 +210,33 @@ def parse_headings(lines: list) -> list:
 
 def collect_anchors(text: str) -> set:
     """All anchors a Markdown file offers: heading slugs with GitHub duplicate suffixes, explicit ids."""
-    lines = prepare_markdown(text)
+    def without_fences(source: str) -> str:
+        lines = mask_fences(source)
+        for i in range(front_matter_end(lines)):
+            lines[i] = ""
+        return "\n".join(lines)
+
+    text = text.replace("\r\n", "\n")
+    plain = COMMENT_RE.sub(blank, without_fences(text))
+    # Headings inside a quote get an id as well, so for Markdown headings the quote marks go first.
+    unquoted = without_fences(re.sub(r"^ {0,3}(?:>[ \t]?)+", "", text, flags=re.M))
     anchors = set()
-    used = {}
-    for _number, heading in parse_headings(lines):
+    found = []                             # (line, slug) for both kinds of heading, in the order of the page
+    # A comment inside one line stays until the heading is read: GitHub keeps the space in front of it.
+    for number, heading in parse_headings(COMMENT_RE.sub(
+            lambda m: blank(m) if "\n" in m.group(0) else m.group(0), unquoted).split("\n")):
         explicit = EXPLICIT_ID_RE.search(heading)
         if explicit:
             anchors.add(explicit.group(1))
             heading = heading[:explicit.start()]
-        base = github_slug(heading)
+        found.append((number, github_slug(heading)))
+    for m in HTML_HEADING_RE.finditer(plain):
+        found.append((plain.count("\n", 0, m.start()) + 1, slug_of_text(html_text(m.group(2)))))
+    used = {}
+    for _number, base in sorted(found, key=lambda item: item[0]):
         count = used.get(base, 0)
         used[base] = count + 1
         anchors.add(base if count == 0 else f"{base}-{count}")
-    plain = "\n".join(mask_fences(text.replace("\r\n", "\n")))
-    plain = COMMENT_RE.sub(blank, plain)
     for m in HTML_ID_RE.finditer(plain):
         anchors.add(m.group(1) or m.group(2))
     return anchors
@@ -654,7 +691,11 @@ def check_local(project: Project, ctx, findings: list, linked: set, doc_set: set
         full = os.path.join(project.root, target_rel)
         if os.path.isfile(full):
             anchors = project.anchors(target_rel)
-            if anchors is not None and fragment not in anchors and fragment.lower() not in {a.lower() for a in anchors}:
+            # GitHub shows a README in a box with the id "readme", and puts "user-content-" in front of every id.
+            own_box = fragment.lower() == "readme" and posixpath.splitext(posixpath.basename(target_rel))[0].lower() == "readme"
+            if fragment.startswith("user-content-") and fragment not in (anchors or ()):
+                fragment = fragment[len("user-content-"):]
+            if anchors is not None and not own_box and fragment not in anchors and fragment.lower() not in {a.lower() for a in anchors}:
                 near = difflib.get_close_matches(fragment.lower(), sorted(anchors), n=1, cutoff=0.6)
                 hint = f"did you mean `#{near[0]}`?" if near else "check the heading text; GitHub drops punctuation"
                 where = "this file" if target_rel == rel else f"`{target_rel}`"

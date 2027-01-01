@@ -70,7 +70,7 @@ class SlugTests(unittest.TestCase):
             "`code` in heading": "code-in-heading",
             "Under_score and-dash": "under_score-and-dash",
             "[Link text](http://x.example) here": "link-text-here",
-            "Emoji :rocket: time": "emoji--time",
+            "Emoji :rocket: time": "emoji-rocket-time",
             "**Bold** and _em_": "bold-and-em",
             "Über uns": "über-uns",
             "1. Step one": "1-step-one",
@@ -78,6 +78,45 @@ class SlugTests(unittest.TestCase):
         for heading, slug in cases.items():
             with self.subTest(heading=heading):
                 self.assertEqual(lc.github_slug(heading), slug)
+
+    def test_slugs_match_what_github_shows(self):
+        # Headings as they are written in well-known READMEs, with the id GitHub gives them.
+        cases = {
+            "Respecting `.gitignore`": "respecting-gitignore",
+            "`--height` mode": "--height-mode",
+            "Using application/x-www-form-urlencoded format": "using-applicationx-www-form-urlencoded-format",
+            "Sponsors :heart:": "sponsors-heart",
+            "\\:pray: Contribute": "pray-contribute",
+            "\U0001f399\ufe0f Talk to It": "\ufe0f-talk-to-it",                       # the emoji goes, its variation selector stays
+            "\U0001f9d1\u200d\U0001f4bb Run from source": "\u200d-run-from-source",  # so does the joiner between two emoji
+            "\u092c\u0948\u0920\u0915 \u0915\u0947 \u0928\u094b\u091f\u094d\u0938": "\u092c\u0948\u0920\u0915-\u0915\u0947-\u0928\u094b\u091f\u094d\u0938",
+            "![logo](logo.png) Title": "-title",
+            "`gh repo <name>` command": "gh-repo-name-command",
+            "a \\_b\\_ c": "a-_b_-c",
+        }
+        for heading, slug in cases.items():
+            with self.subTest(heading=heading):
+                self.assertEqual(lc.github_slug(heading), slug)
+
+    def test_headings_in_code_html_quotes_and_comments(self):
+        text = "\n".join([
+            "# Use `--jobs`", "", "## Use `--jobs`", "",
+            '<h2 align="center">', "  Gold <b>Sponsors</b>", "</h2>", "",
+            '<h1 align="center"><img src="x.png"', "> Logo</h1>", "",
+            "> ## Quoted", "> ```", "> # not a heading", "> ```", "",
+            "## Title <!-- note -->", "", "<!--", "## Hidden", "<h2>Hidden too</h2>", "-->", "",
+            "```", "## In a fence", "```"])
+        anchors = lc.collect_anchors(text)
+        self.assertEqual(anchors, {"use---jobs", "use---jobs-1", "--gold-sponsors", "-logo", "quoted", "title-"})
+
+    def test_links_to_the_readme_box_and_prefixed_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "README.md").write_text('# One\n\n<a id="user-content-two"></a>\n\n[a](#readme) [b](#user-content-one) [c](#user-content-two) '
+                             "[d](#user-content-three)\n\n[e](##)\n", encoding="utf-8")
+            Path(tmp, "guide.md").write_text("# Guide\n\n[a](#readme)\n\n[b](README.md#readme)\n", encoding="utf-8")
+            findings, _external, _total = lc.check_documents(lc.Project(tmp), ["README.md", "guide.md"], check_orphans=False)
+            self.assertEqual([(f["rule"], f["file"], f["target"]) for f in findings],
+                             [("LK003", "README.md", "#user-content-three"), ("LK008", "README.md", "##"), ("LK003", "guide.md", "#readme")])
 
     def test_duplicate_headings_get_numeric_suffixes(self):
         anchors = lc.collect_anchors("# Intro\n\n## Usage\n\n## Usage\n\n## Usage\n")

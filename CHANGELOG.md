@@ -4,6 +4,26 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2027-01-01
+
+### Fixed
+
+- `link_check.py` expected the wrong anchor for many headings and then called good links broken
+  (LK003). Checked against GitHub's own pages for the READMEs of 180 well-known projects: of 3,392
+  headings, 1.0.0 had 248 wrong, this version has none. The causes:
+  - text in backticks was removed from a heading instead of kept;
+  - `:heart:` was removed, GitHub keeps the word;
+  - accents, vowel signs (Hindi and others) and the invisible characters that emoji leave behind
+    were removed;
+  - headings written in HTML and headings inside a quote were not seen;
+  - the alt text of an image in a heading was added, GitHub leaves it out.
+- It no longer accepts anchors that do not exist on GitHub (118 in the same READMEs).
+- Links to `#readme` and to ids with GitHub's `user-content-` prefix are understood.
+
+### Changed
+
+- A link to `##` is reported as a placeholder (LK008), the same as `#`.
+
 ## [1.0.0] - 2026-11-13
 
 ### Added

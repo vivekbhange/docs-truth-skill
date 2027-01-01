@@ -249,7 +249,7 @@ class ManifestTests(unittest.TestCase):
     def test_plugin_json(self):
         data = plugin_json()
         self.assertEqual(data["name"], REPO_NAME)
-        self.assertEqual(data["version"], "1.0.0")
+        self.assertEqual(data["version"], "1.0.1")
         self.assertEqual(data["license"], "MIT")
         self.assertEqual(data["author"]["name"], "Vivek Bhange")
         self.assertEqual(data["homepage"], f"https://github.com/vivekbhange/{REPO_NAME}")
@@ -339,6 +339,7 @@ class DocsTests(unittest.TestCase):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn(f"## [{version}] - ", changelog, "every released version needs a CHANGELOG entry")
         self.assertIn("## [1.0.0] - 2026-11-13", changelog)
+        self.assertIn("## [1.0.1] - 2027-01-01", changelog)
         self.assertTrue((ROOT / "CONTRIBUTING.md").exists())
 
     def test_ci_and_gitattributes(self):
