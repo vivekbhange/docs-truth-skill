@@ -43,7 +43,7 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", ".m
 DOC_SKIP_DIRS = SKIP_DIRS - {"docs", "doc", "examples", "tests", "test", "spec"}
 DOC_EXT = {".md", ".markdown", ".rst", ".adoc"}
 CODE_EXT = {".py", ".go", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
-DOC_SKIP_NAMES = ("changelog", "history", "news", "release", "license", "licence", "code_of_conduct", "authors")
+DOC_SKIP_NAMES = ("changelog", "changes", "history", "news", "release", "license", "licence", "code_of_conduct", "authors")
 MAX_FILE_BYTES = 1_000_000
 SEVERITIES = ("high", "medium", "low", "info")
 SEV_RANK = {name: i for i, name in enumerate(SEVERITIES)}
@@ -68,7 +68,10 @@ SYSTEM_ENV = {"PATH", "HOME", "USER", "USERNAME", "SHELL", "PWD", "OLDPWD", "TER
               "TEMP", "TMP", "EDITOR", "VISUAL", "PAGER", "HOSTNAME", "DISPLAY", "LOGNAME", "USERPROFILE",
               "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "COMSPEC", "PATHEXT", "VIRTUAL_ENV", "CI", "TZ",
               "PYTHONPATH", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8", "NO_COLOR",
-              "FORCE_COLOR", "PROGRAMFILES", "CONDA_PREFIX", "SUDO_USER", "PS1"}
+              "FORCE_COLOR", "PROGRAMFILES", "CONDA_PREFIX", "SUDO_USER", "PS1",
+              # read by the network library or the runtime, not by the program itself
+              "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+              "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS"}
 SYSTEM_PREFIXES = ("GITHUB_", "RUNNER_", "XDG_", "LC_", "CI_", "CLAUDE_")
 SHELL_LANGS = {"", "bash", "sh", "shell", "console", "zsh", "text", "txt", "powershell", "ps1", "pwsh", "cmd",
                "bat", "batch", "fish", "shell-session", "sh-session", "terminal", "output"}
@@ -171,6 +174,7 @@ class Definitions:
         self.dynamic = []         # (file, line, why)
         self.unparsable = []
         self.has_version = False
+        self.free_argument = False  # the program takes a plain argument, so a bare word need not be a command
         self.code_files = 0
         self.frameworks = set()
         self.code_text = ""
@@ -355,7 +359,8 @@ def extract_python(rel: str, text: str, defs: Definitions) -> None:
         return
     nodes = [n for n in ast.walk(tree) if hasattr(n, "lineno")]
     nodes.sort(key=lambda n: (n.lineno, getattr(n, "col_offset", 0)))
-    scope = {}
+    scope = {"# has subcommands": any(name_of(n.func) in ("add_parser", "add_subparsers") for n in nodes if isinstance(n, ast.Call))}
+    decorators = {id(d) for n in nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) for d in n.decorator_list}
     for node in nodes:
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
             call = node.value
@@ -383,6 +388,15 @@ def extract_python(rel: str, text: str, defs: Definitions) -> None:
                 register_command(defs, node, rel)
             if attr in ("add_argument", "add_option") and isinstance(node.func, ast.Attribute):
                 read_argparse_call(node, scope, rel, defs)
+            elif isinstance(node.func, ast.Call) and name_of(node.func.func) == "command" and "typer" in text and node.args:
+                given = node.func.args[0] if node.func.args else kw_of(node.func, "name")
+                name = const_str(given) if given is not None else None
+                if name:
+                    defs.commands.setdefault(name, (rel, node.lineno))
+            elif attr in ("option", "Option") and "click" in text and id(node) not in decorators and node.args:
+                # shared options: click.option(...)(function), or click.Option(["--app"], ...)
+                declared = node.args[0].elts if isinstance(node.args[0], (ast.List, ast.Tuple)) else node.args
+                read_click_option(node, [const_str(a) for a in declared if const_str(a)], None, rel, defs)
             elif attr in ("getenv", "get", "setdefault", "pop") and node.args:
                 func = node.func
                 reads_env = (isinstance(func, ast.Attribute) and is_environ(func.value) and attr != "getenv") or \
@@ -454,6 +468,9 @@ def read_argparse_call(call, scope: dict, rel: str, defs: Definitions) -> None:
         defs.dynamic.append((rel, call.lineno, "add_argument with a name that is not a string literal"))
     names = [s for s in strings if s.startswith("-")]
     if not names:
+        if strings and command is None and isinstance(receiver, ast.Name) and receiver.id in scope \
+                and call.func.attr == "add_argument":
+            defs.free_argument = defs.free_argument or not scope.get("# has subcommands")
         return
     defs.frameworks.add("argparse")
     action_node = kw_of(call, "action")
@@ -488,6 +505,8 @@ def read_click_function(func, rel: str, defs: Definitions) -> None:
         elif attr in ("command", "group"):
             root_style = isinstance(target, ast.Name) or (isinstance(target, ast.Attribute) and name_of(target.value) == "click")
             call = decorator_call(dec)
+            if call is not None and "Default" in name_of(kw_of(call, "cls") or call):
+                defs.free_argument = True          # click-default-group: words that are no command go to the default one
             explicit = None
             if call is not None:
                 explicit = const_str(call.args[0]) if call.args and const_str(call.args[0]) else None
@@ -497,20 +516,24 @@ def read_click_function(func, rel: str, defs: Definitions) -> None:
                 command_name = explicit or func.name.replace("_", "-")
                 defs.commands.setdefault(command_name, (rel, func.lineno))
     for opt in options:
-        names = flag_names_from([const_str(a) for a in opt.args if const_str(a)])
-        if not names:
-            continue
-        defs.frameworks.add("click")
-        default, env_default = default_from_node(kw_of(opt, "default"))
-        envvar = kw_of(opt, "envvar")
-        env = const_str(envvar) if envvar is not None else env_default
-        if env:
-            defs.add_env(env, rel, opt.lineno, "click envvar")
-        flagish = any(kw_of(opt, k) is not None and py_literal(kw_of(opt, k)) == "true" for k in ("is_flag", "count"))
-        flagish = flagish or kw_of(opt, "flag_value") is not None or any("/" in const_str(a) for a in opt.args if const_str(a))
-        help_node = kw_of(opt, "help")
-        defs.flags.append(Flag(names, command_name, default, squash(const_str(help_node) or "") if help_node is not None else "",
-                               not flagish, rel, opt.lineno, "click", env))
+        read_click_option(opt, [const_str(a) for a in opt.args if const_str(a)], command_name, rel, defs)
+
+
+def read_click_option(opt, declared: list, command_name, rel: str, defs: Definitions) -> None:
+    names = flag_names_from(declared)
+    if not names:
+        return
+    defs.frameworks.add("click")
+    default, env_default = default_from_node(kw_of(opt, "default"))
+    envvar = kw_of(opt, "envvar")
+    env = const_str(envvar) if envvar is not None else env_default
+    if env:
+        defs.add_env(env, rel, opt.lineno, "click envvar")
+    flagish = any(kw_of(opt, k) is not None and py_literal(kw_of(opt, k)) == "true" for k in ("is_flag", "count"))
+    flagish = flagish or kw_of(opt, "flag_value") is not None or any("/" in text for text in declared)
+    help_node = kw_of(opt, "help")
+    defs.flags.append(Flag(names, command_name, default, squash(const_str(help_node) or "") if help_node is not None else "",
+                           not flagish, rel, opt.lineno, "click", env))
 
 
 def read_typer_function(func, rel: str, defs: Definitions, commands: list) -> None:
@@ -519,10 +542,13 @@ def read_typer_function(func, rel: str, defs: Definitions, commands: list) -> No
         target = dec.func if isinstance(dec, ast.Call) else dec
         if name_of(target) in ("command", "callback") and not (isinstance(target, ast.Attribute) and name_of(target.value) == "click"):
             cmd_dec = dec
-    if cmd_dec is None:
+    registered_elsewhere = cmd_dec is None       # app.command("version")(version), often in another file
+    if registered_elsewhere and not any(
+            isinstance(n, ast.Call) and name_of(n.func) == "Option" and (isinstance(n.func, ast.Name) or dotted(n.func) == "typer.Option")
+            for n in ast.walk(func.args)):
         return
     target = cmd_dec.func if isinstance(cmd_dec, ast.Call) else cmd_dec
-    is_callback = name_of(target) == "callback"
+    is_callback = not registered_elsewhere and name_of(target) == "callback"
     name = None
     if isinstance(cmd_dec, ast.Call):
         name = const_str(cmd_dec.args[0]) if cmd_dec.args and const_str(cmd_dec.args[0]) else None
@@ -572,6 +598,12 @@ def read_typer_function(func, rel: str, defs: Definitions, commands: list) -> No
             defs.add_env(env, rel, func.lineno, "typer envvar")
         flags.append(Flag(names, name, shown_default, squash(const_str(help_node) or "") if help_node is not None else "",
                           not is_bool, rel, func.lineno, "typer", env))
+    if registered_elsewhere:
+        defs.frameworks.add("typer")
+        defs.flags.extend(flags)
+        for flag in flags:
+            flag.command = None
+        return
     commands.append((name, rel, func.lineno, flags, is_callback))
 
 
@@ -820,7 +852,7 @@ def extract_code(root: str, code_paths, excludes) -> Definitions:
             files = [(os.path.relpath(base, root).replace(os.sep, "/"))]
         else:
             files = [os.path.normpath(os.path.join(os.path.relpath(base, root), rel)).replace(os.sep, "/")
-                     for rel in walk_files(base, SKIP_DIRS, excludes, CODE_EXT)]
+                     for rel in walk_files(base, SKIP_DIRS | {".github"}, excludes, CODE_EXT)]
         for rel in files:
             if rel in seen or is_test_file(rel):
                 continue
@@ -851,7 +883,7 @@ def extract_code(root: str, code_paths, excludes) -> Definitions:
 # --------------------------------------------------------------------------------------
 
 class Mention:
-    def __init__(self, kind, name, file, line, section, first_run, context, command=None, default=None):
+    def __init__(self, kind, name, file, line, section, first_run, context, command=None, default=None, words=()):
         self.kind = kind          # flag, command, env
         self.name = name
         self.file = file
@@ -861,6 +893,7 @@ class Mention:
         self.context = context    # command (inside a command line of this CLI) or loose
         self.command = command
         self.default = default
+        self.words = words        # every bare word of the command line, for nested commands
 
 
 def doc_files_default(root: str, excludes) -> list:
@@ -1012,11 +1045,11 @@ class DocScanner:
     def env_ok(self, name: str) -> bool:
         return self.include_system or not is_system_env(name)
 
-    def add(self, kind, name, file, line, section, context, command=None, default=None):
+    def add(self, kind, name, file, line, section, context, command=None, default=None, words=()):
         if kind == "flag" and context == "loose" and re.fullmatch(r"-[A-Za-z][\w-]+", name) and "go-flag" not in self.defs.frameworks:
             return          # `-or-later`, `-only`: not a flag outside Go-style CLIs
         self.mentions.append(Mention(kind, name, file, line, section, bool(FIRST_RUN_RE.search(section or "")),
-                                     context, command, default))
+                                     context, command, default, words))
 
     def scan(self, rel: str, text: str) -> None:
         ext = os.path.splitext(rel)[1].lower()
@@ -1115,7 +1148,7 @@ class DocScanner:
     def add_command_mentions(self, rel, number, heading, args):
         skip_next = False
         command = None
-        flags = []
+        flags, words = [], []
         for token in args:
             if token == "--":
                 break
@@ -1134,12 +1167,13 @@ class DocScanner:
                 defined = self.flag_index.get(canon(name))
                 if "=" not in token and defined and defined[0].takes_value:
                     skip_next = True
-            elif command is None and re.fullmatch(r"[a-z][a-z0-9_-]*", token):
-                command = token
+            elif re.fullmatch(r"[a-z][a-z0-9_-]*", token):
+                command = command or token
+                words.append(token)
         if command:
             self.add("command", command, rel, number, heading, "command")
         for name in flags:
-            self.add("flag", name, rel, number, heading, "command", command=command)
+            self.add("flag", name, rel, number, heading, "command", command=command, words=tuple(words))
 
     def scan_fence(self, rel, number, line, lang, heading):
         if lang in ENV_FENCE_LANGS:
@@ -1298,6 +1332,15 @@ def compare(root: str, defs: Definitions, mentions: list, doc_corpus: str, inclu
             return all(("-" + ch) in defined_names or ("-" + ch) in always for ch in name[1:])
         return False
 
+    # A page that never runs this program and names none of its flags is about another tool (gunicorn, pip, a plugin host).
+    own_pages = {m.file for m in flag_mentions + cmd_mentions if m.context == "command" or (m.kind == "flag" and flag_defined(m.name)
+                                                                                            and canon(m.name) not in always)}
+
+    def flag_severity(group) -> str:
+        if any(m.context == "command" for m in group):
+            return "high"
+        return "medium" if any(m.file in own_pages for m in group) else "low"
+
     missing_flags, missing_cmds = [], []
     if not parser_found:
         if flag_mentions or cmd_mentions:
@@ -1322,16 +1365,20 @@ def compare(root: str, defs: Definitions, mentions: list, doc_corpus: str, inclu
             if dynamic_flag_files:
                 sev = lower_severity(sev)
             near = difflib.get_close_matches(name, sorted(defs.commands), n=1, cutoff=0.6)
+            if defs.free_argument:
+                if not near:
+                    continue
+                sev = "low"
             missing_cmds.append((first, group, sev, near))
         # wrong command scope
         for m in flag_mentions:
-            if m.context != "command" or not m.command or not flag_defined(m.name):
+            if m.context != "command" or not m.command or not flag_defined(m.name) or defs.free_argument:
                 continue
             real = defs.aliases.get(m.command, m.command)
             if real not in defs.commands:
                 continue
             owners = index.get(canon(m.name), [])
-            if not owners or any(f.command is None or f.command == real for f in owners):
+            if not owners or any(f.command is None or f.command == real or f.command in m.words for f in owners):
                 continue
             where = sorted({f.command for f in owners})
             findings.append(make_finding(
@@ -1380,7 +1427,7 @@ def compare(root: str, defs: Definitions, mentions: list, doc_corpus: str, inclu
         used_undoc.add(fi)
         group, flag = missing_flags[gi], undocumented_flags[fi]
         first = min(group, key=lambda m: (m.context != "command", m.file, m.line))
-        sev = "high" if any(m.context == "command" for m in group) else "medium"
+        sev = flag_severity(group)
         real = max(flag.names, key=lambda n: similar(first.name, n))
         findings.append(make_finding(
             "CD007", sev, first.file, first.line,
@@ -1391,7 +1438,7 @@ def compare(root: str, defs: Definitions, mentions: list, doc_corpus: str, inclu
         if gi in used_missing:
             continue
         first = min(group, key=lambda m: (m.context != "command", m.file, m.line))
-        sev = "high" if any(m.context == "command" for m in group) else "medium"
+        sev = flag_severity(group)
         note = ""
         if dynamic_flag_files:
             sev = lower_severity(sev)

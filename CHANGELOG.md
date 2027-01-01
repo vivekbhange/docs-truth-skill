@@ -22,6 +22,12 @@ All notable changes to this project are listed here. The format follows
 - `snippet_check.py` reported paths that a reader makes, not the project (SN014): virtual
   environments, build output, folders cloned earlier in the document, and stand-in names such as
   `your-project`. In the READMEs of 100 well-known projects 15 of 16 such findings are gone.
+- `cli_drift.py` gave many false alarms on large command-line tools. On eight of them, findings
+  marked high went from 18 to 2 and medium from 212 to 75. It now reads click options that are
+  shared between commands, typer commands registered in another file, nested commands, and
+  programs that take a plain argument (`find user123` is not a missing command `user123`). It no
+  longer reads `CHANGES` files as current docs, or expects a program to read `HTTPS_PROXY` itself.
+  A flag on a page that never mentions the program is now a low finding.
 - JSON properties to paste into a file, JSON5 and TOML templates with `{{ }}` are no longer called
   invalid.
 

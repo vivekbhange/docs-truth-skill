@@ -187,6 +187,61 @@ class PythonExtractionTests(unittest.TestCase):
         self.assertEqual(defs.commands, {})
         self.assertIsNone([f for f in defs.flags if "--flag" in f.names][0].command)
 
+    def test_typer_command_registered_in_another_file(self):
+        defs = definitions({
+            "version.py": """
+                import typer
+                def version(features: bool = typer.Option(False, "--features")):
+                    pass
+            """,
+            "app.py": """
+                import typer
+                from version import version
+                app = typer.Typer()
+                app.command("version")(version)
+            """})
+        self.assertEqual([(f.names, f.command) for f in defs.flags], [(["--features"], None)])
+        self.assertEqual(sorted(defs.commands), ["version"])
+
+    def test_click_options_outside_decorators(self):
+        defs = definitions({"app.py": """
+            import click
+
+            def shared(fn):
+                for option in (click.option("debug", "--td", "--tools-debug", is_flag=True, envvar="TOOLS_DEBUG"),):
+                    fn = option(fn)
+                return fn
+
+            app_option = click.Option(["-A", "--app"], help="The app to load")
+        """})
+        self.assertEqual(sorted(tuple(f.names) for f in defs.flags), [("--td", "--tools-debug"), ("-A", "--app")])
+        self.assertIn("TOOLS_DEBUG", defs.envs)
+
+    def test_words_that_are_arguments_not_commands(self):
+        plain = definitions({"app.py": """
+            import argparse
+            parser = argparse.ArgumentParser(prog="find")
+            parser.add_argument("username")
+            parser.add_argument("--site")
+        """})
+        self.assertTrue(plain.free_argument)
+        with_commands = definitions({"app.py": """
+            import argparse
+            parser = argparse.ArgumentParser(prog="tp")
+            sub = parser.add_subparsers()
+            run = sub.add_parser("run")
+            run.add_argument("target")
+        """})
+        self.assertFalse(with_commands.free_argument)
+        default_group = definitions({"app.py": """
+            import click
+            from click_default_group import DefaultGroup
+            @click.group(cls=DefaultGroup, default="prompt")
+            def cli():
+                pass
+        """})
+        self.assertTrue(default_group.free_argument)
+
     def test_environment_reads(self):
         defs = definitions({"e.py": """
             import os
@@ -473,6 +528,35 @@ class DocExtractionTests(unittest.TestCase):
             scanner = cd.DocScanner({"tp"}, defs, False)
             scanner.scan("guide.rst", "Run it\n\n.. code-block:: bash\n\n   tp --rst-flag\n\nafter\n")
         self.assertEqual([m.name for m in scanner.mentions], ["--rst-flag"])
+
+
+class RealProjectTests(unittest.TestCase):
+    """Shapes that gave false alarms in well-known command-line tools."""
+    APP = """
+        import argparse
+        parser = argparse.ArgumentParser(prog="tp")
+        sub = parser.add_subparsers()
+        listing = sub.add_parser("list")
+        listing.add_argument("--json")
+        sub.add_parser("aliases")
+    """
+
+    def found(self, docs):
+        tree = {"app.py": self.APP}
+        tree.update(docs)
+        return [(f["rule"], f["severity"], f["item"]) for f in analyse(tree)["findings"] if f["rule"] not in ("CD004", "CD005", "CD006")]
+
+    def test_flag_of_a_nested_command(self):
+        self.assertEqual(self.found({"README.md": "```bash\ntp aliases list --json\n```\n"}), [])
+        self.assertEqual(self.found({"README.md": "```bash\ntp aliases --json\n```\n"}), [("CD009", "medium", "--json")])
+
+    def test_changelog_and_library_variables_are_not_promises(self):
+        self.assertEqual(self.found({"CHANGES.md": "- Removed `--old-flag` and the `OLD_SETTING` variable.\n",
+                                     "README.md": "```bash\ntp list --json\n```\n\nSet the `HTTPS_PROXY` environment variable behind a proxy.\n"}), [])
+
+    def test_a_page_about_another_tool_is_only_a_low_finding(self):
+        docs = {"README.md": "```bash\ntp list --json\n```\n\nAdd `--gone` to see more.\n", "deploy.md": "Start it with `--workers`.\n"}
+        self.assertEqual(sorted(self.found(docs)), [("CD001", "low", "--workers"), ("CD001", "medium", "--gone")])
 
 
 class FalsePositiveGuardTests(unittest.TestCase):
